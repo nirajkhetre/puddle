@@ -12,6 +12,7 @@ How puddle is put together, what Windows does that the documentation doesn't say
 | `src/tools.rs` | The six tools, each with a chip, a tile and a card |
 | `src/main.rs` | Layout, motion, input, the message loop, and the scripted pictures |
 | `tests/live.ps1` | Drives the real app and checks it against Windows itself |
+| `tests/bubble.ps1` | Previews, menu, pinning and Start with Windows, without touching the mouse |
 
 The only dependency is the `windows` crate.
 
@@ -27,6 +28,12 @@ The only dependency is the `windows` crate.
 
 **One tall window.** The bar's window is as tall as the open drawer, but a window region limits it to the liquid, so clicks elsewhere reach the apps below. Only the drawn area grows when the drawer opens, which avoids flicker.
 
+**The drop above the bar.** Label, previews and menu are one bubble that changes size (`Bubble` in `main.rs`). Clicks use the size it is heading for (`bubble_box`), and only the liquid takes its time getting there (`bubble_now`).
+
+**Previews.** Windows draws them itself, live, through DWM thumbnails, so puddle never sees or copies another window's pixels. A thumbnail needs an ordinary window to land on, so each gets a small one that floats over the liquid and lets the mouse through. A minimised window has no picture, so its icon is shown.
+
+**Pins.** They come from the Windows taskbar until the first change on puddle's own bar. From then on puddle keeps its own list (`pins=own` in the settings).
+
 **Adding a tool.** Add it to `Tool` and `ALL` in `tools.rs`, then fill in its icon, value, level and click. The three sizes come from there.
 
 ## Windows surprises
@@ -39,14 +46,19 @@ The only dependency is the `windows` crate.
 
 ## Testing
 
+`tests/bubble.ps1` opens two windows of its own and sends messages straight to the bar, which trusts them because of `PUDDLE_TEST=1`. **Icons move when something is pinned, so a test must never click a remembered position.** An early version did, and "Close window" landed on an unrelated app. It now clicks only after the log confirms whose menu or previews are open. Keep it that way.
+
+Compile before running it. A build running at the same time can delay the bar by ten seconds.
+
 `tests/live.ps1` moves the real pointer, so leave the mouse alone while it runs. Its drag positions assume a 1536 × 864 desktop (1920 × 1080 at 125%). Its "idle" figure only means something if the mouse stayed put.
 
 `PUDDLE_TRACE=1` logs startup steps and frame timings. `PUDDLE_SOFT=1` draws without the graphics card; it is far slower and only useful for checking. `PUDDLE_HOME` moves the settings folder.
 
-To redo the pictures, set `PUDDLE_WALL` to the full path of `docs\wallpaper.jpg`, then run `puddle --shots <folder>` and `puddle --film <folder>`. They use a fixed list of everyday apps, never what is open on the PC.
+To redo the pictures, set `PUDDLE_WALL` to the full path of `docs\wallpaper.jpg`, then run `puddle --shots <folder>` and `puddle --film <folder>`. They use a fixed list of everyday apps, never what is open on the PC. The windows inside the preview picture are drawn samples, because real previews only exist on a real desktop.
 
 ## Where to pick up
 
 1. Check the music ripples with a song playing, plugged in. The frame cap was added after the last full live run.
 2. Check Show Desktop (Win+D) and full-screen games. Both are handled in code but untested.
-3. Then the list in the [README](../README.md#not-there-yet). Window previews and starting with Windows would change daily use the most.
+3. Run `tests/live.ps1 -Guard` again: the drawer and the bar's click area changed when the bubble was added.
+4. Then the list in the [README](../README.md#not-there-yet). Reordering apps and a second monitor would change daily use the most.

@@ -8,7 +8,7 @@ use windows::{
         Graphics::{Dwm::*, Gdi::*},
         Media::Audio::{Endpoints::*, *},
         Storage::{EnhancedStorage::*, Packaging::Appx::*},
-        System::{Com::*, Power::*, Registry::HKEY_CURRENT_USER, SystemInformation::*, Threading::*},
+        System::{Com::*, Power::*, Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW}, SystemInformation::*, Threading::*},
         UI::{Input::KeyboardAndMouse::*, Shell::{PropertiesSystem::*, *}, WindowsAndMessaging::*},
     },
     core::*,
@@ -21,6 +21,19 @@ pub fn reg_string(path: &str, name: &str) -> Option<String> {
     let mut len = 512u32;
     let hr = unsafe { SHGetValueW(HKEY_CURRENT_USER, &HSTRING::from(path), &HSTRING::from(name), None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)) };
     (hr == ERROR_SUCCESS).then(|| wide(&buf))
+}
+
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+pub fn autostart() -> bool { reg_string(RUN, "puddle").is_some() }
+pub fn set_autostart(on: bool) {
+    let (key, name) = (HSTRING::from(RUN), w!("puddle"));
+    let done = unsafe {
+        if on {
+            let exe: Vec<u16> = format!("\"{}\"", std::env::current_exe().unwrap_or_default().display()).encode_utf16().chain([0]).collect();
+            RegSetKeyValueW(HKEY_CURRENT_USER, &key, name, REG_SZ.0, Some(exe.as_ptr() as *const _), exe.len() as u32 * 2)
+        } else { RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, name) }
+    };
+    if done != ERROR_SUCCESS { log(&format!("start with Windows: {done:?}")); }
 }
 
 // ---- windows and apps -------------------------------------------------------------------------------------------
@@ -198,6 +211,38 @@ pub fn focus(h: isize) {
         if !SetForegroundWindow(h).as_bool() { SwitchToThisWindow(h, true); }
     }
 }
+/// Asks the window to close, the way its own X does, so it can still offer to save.
+pub fn close(h: isize) { unsafe { let _ = PostMessageW(Some(HWND(h as *mut _)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)); } }
+pub fn minimised(h: isize) -> bool { unsafe { IsIconic(HWND(h as *mut _)).as_bool() } }
+/// Width over height of a window, without its invisible resize border.
+pub fn aspect(h: isize) -> f32 {
+    let mut r = RECT::default();
+    let ok = unsafe { DwmGetWindowAttribute(HWND(h as *mut _), DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, size_of::<RECT>() as u32).is_ok() };
+    if !ok || minimised(h) || r.bottom <= r.top { 1.6 } else { (r.right - r.left) as f32 / (r.bottom - r.top) as f32 }
+}
+/// A live picture of another window. Windows itself keeps it up to date; we never see or copy the pixels.
+/// It needs an ordinary window to land on, so it floats just above the liquid and lets the mouse through.
+pub struct Peek { hwnd: HWND, thumb: isize }
+impl Peek {
+    pub fn new(host: HWND, src: isize, w: i32, h: i32) -> Option<Peek> {
+        unsafe {
+            let thumb = DwmRegisterThumbnail(host, HWND(src as *mut _)).map_err(|e| log(&format!("preview: {e}")));
+            let Ok(thumb) = thumb else { let _ = DestroyWindow(host); return None };
+            let _ = DwmSetWindowAttribute(host, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUNDSMALL as *const _ as *const _, 4);
+            let _ = DwmUpdateThumbnailProperties(thumb, &DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY, opacity: 255, fVisible: true.into(),
+                rcDestination: RECT { left: 0, top: 0, right: w, bottom: h }, ..Default::default()
+            });
+            let p = Peek { hwnd: host, thumb };
+            p.fade(0.);
+            let _ = SetWindowPos(host, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            Some(p)
+        }
+    }
+    pub fn fade(&self, a: f32) { unsafe { let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), (a.clamp(0., 1.) * 255.) as u8, LWA_ALPHA); } }
+}
+impl Drop for Peek { fn drop(&mut self) { unsafe { let _ = DwmUnregisterThumbnail(self.thumb); let _ = DestroyWindow(self.hwnd); } } }
+
 pub fn press(k: VIRTUAL_KEY) {
     unsafe { keybd_event(k.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0); keybd_event(k.0 as u8, 0, KEYEVENTF_KEYUP, 0); }
 }

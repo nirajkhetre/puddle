@@ -20,6 +20,10 @@ The bar, the drawer and the widgets are one material. They swell, pour into each
 
 ![The drawer, with tools on top and apps below](docs/media/drawer.webp)
 
+**One drop, three shapes.** Rest on an app and its label grows into live previews of its windows. Right-click and the same drop becomes a menu.
+
+![Live previews of an app's two windows, and the menu for the same app](docs/media/bubble.webp)
+
 **It can replace the Windows taskbar, safely.** One switch in the drawer hides the real one. If puddle quits or crashes, a tiny guard process brings it back.
 
 <details>
@@ -48,8 +52,11 @@ cargo build --release
 | Right-click a chip or widget | Remove it |
 | Scroll on Volume or Timer | Change it |
 | Click a running app | Focus it, minimise it, or go to its next window |
+| Rest on a running app | Live previews. Click one to go there, or its x to close it |
+| Right-click an app | New window, keep on bar or unpin, close |
 | Middle-click an app | Open another window |
 | **Hide the Windows taskbar** in the drawer | puddle takes over. The arrow on the bar brings the real one back for a few seconds |
+| **Start with Windows** in the drawer | puddle opens when you sign in |
 | **Quit** in the drawer | Everything goes back to how it was |
 
 Settings are in `%APPDATA%\puddle\puddle.txt`. Problems are logged to `puddle.log` beside it.
@@ -71,9 +78,9 @@ On battery, music no longer moves the water.
 
 ## Not there yet
 
-- Window previews, and a right-click menu on apps
+- Dragging apps on the bar into a new order
 - Its own tray icons (Windows has no official way to read them; the arrow shows the real taskbar instead)
-- Starting with Windows, and an installer
+- An installer
 - A second monitor
 - More tools: weather, notes, brightness, clipboard
 - A settings screen: bar position, size, accent, other liquids
@@ -83,6 +90,7 @@ On battery, music no longer moves the water.
 ```powershell
 cargo test --release           # search, motion, settings, and that it really goes still
 .\target\release\puddle.exe --shots out    # every state as a PNG, without touching your screen
+pwsh tests\bubble.ps1          # previews, menu, pinning, in the real app. Never touches your mouse
 pwsh tests\live.ps1 -Guard     # the real app, start to finish. It moves your mouse and hides the taskbar for a few seconds
 ```
 

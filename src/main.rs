@@ -22,6 +22,8 @@ const GAP: f32 = 10.; // under the bar, and between its puddles
 const STRIP: f32 = 150.; // what is drawn while the drawer is closed: the bar plus room for labels
 const M: f32 = 28.; // clear margin around a card, for its shadow and wobble
 const PANEL: (f32, f32) = (740., 560.);
+const THUMB: f32 = 122.; // height of a window preview
+const ROW: f32 = 35.; // height of a menu line
 const BEAT: f32 = 0.04; // seconds between frames when only music moves the water
 const WM_NEWS: u32 = WM_APP + 1;
 const WM_WINDOWS: u32 = WM_APP + 2;
@@ -86,7 +88,7 @@ fn fuzzy(q: &str, name: &str) -> Option<i32> {
 }
 
 #[derive(Default, Clone, PartialEq, Debug)]
-struct Config { chips: Vec<Tool>, cards: Vec<(Tool, f32, f32, bool)>, replace: bool, used: HashMap<String, u32>, minutes: u32 }
+struct Config { chips: Vec<Tool>, cards: Vec<(Tool, f32, f32, bool)>, replace: bool, used: HashMap<String, u32>, minutes: u32, pins: Option<Vec<AppSlot>> }
 impl Config {
     fn first_run(screen: (f32, f32)) -> Self {
         Config {
@@ -109,6 +111,10 @@ impl Config {
                     }
                 }
                 "replace" => c.replace = v == "1",
+                "pins" => c.pins = Some(vec![]),
+                "pin" => if let [id, name, open] = v.split('|').collect::<Vec<_>>()[..] {
+                    c.pins.get_or_insert_default().push(AppSlot { id: id.into(), name: name.into(), open: open.into(), pinned: true, wins: vec![] });
+                }
                 "minutes" => c.minutes = v.parse().unwrap_or(25).clamp(1, 180),
                 "used" => if let Some((n, id)) = v.split_once(',') { c.used.insert(id.into(), n.parse().unwrap_or(1)); }
                 _ => {}
@@ -118,6 +124,11 @@ impl Config {
     }
     fn text(&self) -> String {
         let mut s = format!("replace={}\nminutes={}\n", self.replace as u8, self.minutes);
+        // Absent until the first change; until then the pins come from the Windows taskbar.
+        if let Some(p) = &self.pins {
+            s += "pins=own\n";
+            for a in p { s += &format!("pin={}|{}|{}\n", a.id, a.name.replace('|', " "), a.open); }
+        }
         for t in &self.chips { s += &format!("chip={}\n", t.name()); }
         for (t, x, y, f) in &self.cards { s += &format!("card={},{x:.0},{y:.0},{}\n", t.name(), *f as u8); }
         let mut u: Vec<_> = self.used.iter().collect();
@@ -134,7 +145,12 @@ impl Config {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Slot { Start, App(usize), Chip(usize), Tray }
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Hit { None, Body, Slot(Slot), Tile(Tool), Entry(usize), Replace, Quit }
+enum Hit { None, Body, Slot(Slot), Tile(Tool), Entry(usize), Replace, Startup, Quit, Bubble, Peek(usize), PeekClose(usize), Menu(usize) }
+/// What the drop above the bar is showing. It is one drop that changes shape, not three popups.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Bubble { Label, Peek, Menu }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Act { Open, Pin, Close }
 struct Item { key: String, slot: Slot, b: R }
 #[derive(Default, Clone, Copy)]
 struct Anim { x: Spring, grow: Spring, hover: Spring, hop: Spring }
@@ -167,10 +183,11 @@ enum Pace { Still, Slow, Full }
 struct App {
     g: Gfx, hwnd: HWND, surf: Option<Surface>, sys: Sys, live: Live, cfg: Config, win_h: f32,
     pins: Vec<AppSlot>, apps: Vec<AppSlot>, front: isize, anims: HashMap<String, Anim>, edges: [(Spring, Spring); 3], ripples: Vec<[f32; 4]>,
-    hover: Option<String>, label: Spring, label_text: String, label_x: Spring, mouse: (f32, f32), press: Option<(Hit, f32, f32)>,
+    hover: Option<String>, label: Spring, label_text: String, label_x: Spring,
+    bubble: Bubble, bub: (Spring, Spring), bub_in: f32, thumbs: Vec<(isize, f32)>, peeks: Vec<Option<Peek>>, startup: bool, mouse: (f32, f32), press: Option<(Hit, f32, f32)>,
     open: Spring, query: String, entries: Vec<Entry>, found: Vec<usize>, pick: usize, scroll: Spring, asked: HashSet<String>,
     cards: Vec<Card>, ask: Option<mpsc::Sender<Ask>>, news: Option<mpsc::Receiver<News>>,
-    time: f32, last: Instant, dirty: bool, seen: String, region: (i32, i32, bool, bool), before: RECT, guarded: bool, peek: f32, tracking: bool, quake: f32,
+    time: f32, last: Instant, dirty: bool, seen: String, region: (i32, i32, i32, bool), before: RECT, guarded: bool, peek: f32, tracking: bool, quake: f32,
     pace: Pace, scans: (u32, f32), slow: (u32, f32), // window scans and music frames: how many, and seconds spent
     spent: [f32; 4], // moving frames, then seconds in motion, drawing and waiting for the screen
 }
@@ -184,9 +201,10 @@ impl App {
         let mut a = App {
             hwnd: HWND::default(), surf: None, sys: Sys::new(), live: Live::default(), win_h, pins, apps, front: 0, anims: HashMap::new(),
             edges: [(mid, mid); 3], ripples: vec![], hover: None, label: Spring::default(), label_text: String::new(), label_x: Spring::default(),
+            bubble: Bubble::Label, bub: Default::default(), bub_in: 0., thumbs: vec![], peeks: vec![], startup: false,
             mouse: (-1., -1.), press: None, open: Spring::default(), query: String::new(), entries: vec![], found: vec![], pick: 0,
             scroll: Spring::default(), asked: HashSet::new(), cards: vec![], ask: None, news: None, time: 0., last: Instant::now(), dirty: true,
-            seen: String::new(), region: (0, 0, false, false), before: RECT::default(), guarded: false, peek: 0., tracking: false, quake: 0., pace: Pace::Still, scans: (0, 0.), slow: (0, 0.), spent: [0.; 4], g, cfg,
+            seen: String::new(), region: (0, 0, 0, false), before: RECT::default(), guarded: false, peek: 0., tracking: false, quake: 0., pace: Pace::Still, scans: (0, 0.), slow: (0, 0.), spent: [0.; 4], g, cfg,
         };
         a.live.timer_total = a.cfg.minutes as f32 * 60.;
         a.live.timer_left = a.live.timer_total;
@@ -233,9 +251,9 @@ impl App {
         let w = (p.w - 56. - 50.) / 6.;
         r(p.x + 28. + i as f32 * (w + 10.), p.y + 80., w, 84.)
     }
-    fn footer(&self) -> (R, R) {
+    fn footer(&self) -> (R, R, R) {
         let p = self.panel();
-        (r(p.x + 22., p.y + p.h - 48., 250., 34.), r(p.x + p.w - 96., p.y + p.h - 48., 74., 34.))
+        (r(p.x + 22., p.y + p.h - 48., 236., 34.), r(p.x + 268., p.y + p.h - 48., 190., 34.), r(p.x + p.w - 96., p.y + p.h - 48., 74., 34.))
     }
     fn hit(&self, x: f32, y: f32) -> Hit {
         if self.open.to > 0.5 && self.panel().has(x, y) {
@@ -245,11 +263,105 @@ impl App {
             if self.grid().has(x, y) {
                 for n in 0..self.found.len() { if self.cell(n).has(x, y) { return Hit::Entry(n); } }
             }
-            let (rep, quit) = self.footer();
-            return if rep.has(x, y) { Hit::Replace } else if quit.has(x, y) { Hit::Quit } else { Hit::Body };
+            let (rep, start, quit) = self.footer();
+            return if rep.has(x, y) { Hit::Replace } else if start.has(x, y) { Hit::Startup } else if quit.has(x, y) { Hit::Quit } else { Hit::Body };
+        }
+        if self.hover.is_some() && self.bubble != Bubble::Label && self.open.to < 0.5 {
+            let b = self.bubble_box();
+            if b.has(x, y) {
+                if self.bubble == Bubble::Menu { return self.menu().iter().enumerate().find(|(i, _)| self.row(*i).has(x, y)).map_or(Hit::Bubble, |(i, _)| Hit::Menu(i)); }
+                for (i, (_, t)) in self.thumb_boxes().into_iter().enumerate() {
+                    if r(t.x + t.w - 22., t.y - 24., 26., 24.).has(x, y) { return Hit::PeekClose(i); }
+                    if r(t.x - 5., t.y - 24., t.w + 10., t.h + 30.).has(x, y) { return Hit::Peek(i); }
+                }
+                return Hit::Bubble;
+            }
+            // The gap between the bar and the bubble, so the pointer can cross it.
+            if x >= b.x && x < b.x + b.w && y >= b.y && y < self.bar_y() - 4. { return Hit::Bubble; }
         }
         if y < self.bar_y() - 4. { return Hit::None; }
         self.layout().0.into_iter().find(|i| i.b.has(x, i.b.cy())).map_or(Hit::None, |i| Hit::Slot(i.slot))
+    }
+
+    // ---- the drop above the bar ----
+    /// The app the bubble belongs to.
+    fn owner(&self) -> Option<usize> { let id = self.hover.as_deref()?.strip_prefix("app:")?; self.apps.iter().position(|a| a.id == id) }
+    fn menu(&self) -> Vec<(Act, String)> {
+        let Some(a) = self.owner().map(|i| &self.apps[i]) else { return vec![] };
+        let mut m = vec![(Act::Open, if a.wins.is_empty() { "Open" } else { "New window" }.to_string()), (Act::Pin, if a.pinned { "Unpin from bar" } else { "Keep on bar" }.into())];
+        if !a.wins.is_empty() { m.push((Act::Close, if a.wins.len() == 1 { "Close window".into() } else { format!("Close {} windows", a.wins.len()) })); }
+        m
+    }
+    /// Where the bubble is heading. Clicks and contents use this; only the liquid itself takes its time getting there.
+    fn bubble_box(&self) -> R {
+        let (w, h) = (self.bub.0.to, self.bub.1.to);
+        let x = self.label_x.to.clamp(w / 2. + 12., self.g.screen.0 - w / 2. - 12.);
+        r(x - w / 2., self.bar_y() - 33.5 - h, w, h)
+    }
+    fn row(&self, i: usize) -> R { let b = self.bubble_box(); r(b.x + 8., b.y + 8. + i as f32 * ROW, b.w - 16., ROW) }
+    fn thumb_boxes(&self) -> Vec<(isize, R)> {
+        let b = self.bubble_box();
+        let mut x = b.x + 14.;
+        self.thumbs.iter().map(|(h, w)| { let t = r(x, b.y + 34., *w, THUMB); x += w + 14.; (*h, t) }).collect()
+    }
+    fn show_bubble(&mut self, b: Bubble) {
+        self.bubble = b;
+        self.peeks.clear();
+        self.thumbs.clear();
+        let (w, h) = match b {
+            Bubble::Label => (text_width(&self.g, &self.label_text, 13.5, 600, 100).min(280.) + 28., 31.),
+            Bubble::Menu => { let m = self.menu(); (m.iter().map(|m| text_width(&self.g, &m.1, 14., 600, 100)).fold(0., f32::max) + 78., m.len() as f32 * ROW + 16.) }
+            Bubble::Peek => {
+                let mut full = 14.;
+                for h in self.owner().map(|i| self.apps[i].wins.clone()).unwrap_or_default() {
+                    let w = (THUMB * aspect(h)).clamp(104., 236.);
+                    if full + w + 14. > self.g.screen.0 - 40. { break; } // more windows than fit: the click on the icon still cycles them all
+                    self.thumbs.push((h, w));
+                    full += w + 14.;
+                }
+                (full, THUMB + 48.)
+            }
+        };
+        (self.bub.0.to, self.bub.1.to) = (w, h);
+        if self.label.p < 0.05 { self.bub = (Spring::at(w), Spring::at(h)); }
+        self.bub_in = 0.;
+        self.dirty = true;
+    }
+    fn hide_bubble(&mut self) { self.hover = None; self.peeks.clear(); self.dirty = true; }
+    fn run_act(&mut self, act: Act) {
+        let Some(i) = self.owner() else { return };
+        let app = self.apps[i].clone();
+        match act {
+            Act::Open => launch(&app.open),
+            Act::Close => app.wins.iter().for_each(|w| close(*w)),
+            Act::Pin => {
+                if app.pinned { self.pins.retain(|p| p.id != app.id); } else { self.pins.push(AppSlot { pinned: true, wins: vec![], ..app.clone() }); }
+                self.apps[i].pinned = !app.pinned;
+                self.cfg.pins = Some(self.pins.clone());
+                self.cfg.save();
+                self.apps = apps(&self.apps, &self.pins);
+                self.trace_places();
+            }
+        }
+        self.hide_bubble();
+    }
+    /// The live pictures appear once the drop has reached its size, and go the moment it leaves.
+    fn update_peeks(&mut self) {
+        let near = |s: &Spring| (s.p - s.to).abs() < 5.;
+        let ready = self.bubble == Bubble::Peek && self.hover.is_some() && self.open.to < 0.5 && self.label.p > 0.93 && near(&self.bub.0) && near(&self.bub.1) && near(&self.label_x);
+        if !ready { self.peeks.clear(); return; }
+        if self.peeks.is_empty() && !self.hwnd.is_invalid() {
+            let (s, top) = (self.g.scale, self.g.screen.1 - self.win_h);
+            for (h, t) in self.thumb_boxes() {
+                let px = |v: f32| (v * s).round() as i32;
+                self.peeks.push(if minimised(h) { None } else {
+                    let host = make_window(w!("PuddlePeek"), px(t.x), px(t.y + top), px(t.w), px(t.h), true);
+                    unsafe { SetWindowLongPtrW(host, GWL_EXSTYLE, GetWindowLongPtrW(host, GWL_EXSTYLE) & !(WS_EX_NOREDIRECTIONBITMAP.0 as isize) | (WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as isize); }
+                    Peek::new(host, h, px(t.w), px(t.h))
+                });
+            }
+        }
+        for p in self.peeks.iter().flatten() { p.fade(ease(self.bub_in)); }
     }
 
     // ---- motion ----
@@ -270,8 +382,10 @@ impl App {
             a.hover.to = if self.hover.as_deref() == Some(&i.key) { 1. } else { 0. };
             moving |= a.x.step(dt, 260., 22., 0.05) | a.grow.step(dt, 200., 17., 0.002) | a.hover.step(dt, 420., 24., 0.002) | a.hop.step(dt, 240., 9., 0.05);
         }
-        self.label.to = if self.hover.is_some() && self.open.to < 0.5 && !self.label_text.is_empty() { 1. } else { 0. };
+        self.label.to = if self.hover.is_some() && self.open.to < 0.5 && (self.bubble != Bubble::Label || !self.label_text.is_empty()) { 1. } else { 0. };
         moving |= self.label.step(dt, 330., 23., 0.002) | self.label_x.step(dt, 420., 32., 0.05);
+        moving |= self.bub.0.step(dt, 300., 23., 0.05) | self.bub.1.step(dt, 300., 23., 0.05);
+        if self.hover.is_some() && self.label.p > 0.6 && self.bub_in < 1. { self.bub_in = (self.bub_in + dt / 0.18).min(1.); moving = true; }
         moving |= self.open.step(dt, 150., if self.open.to > 0.5 { 17.5 } else { 25. }, 0.0015);
         moving |= self.scroll.step(dt, 300., 32., 0.1);
         self.ripples.iter_mut().for_each(|r| r[2] += dt);
@@ -334,10 +448,8 @@ impl App {
         }
         let l = self.label.p.clamp(0., 1.1);
         if l > 0.02 {
-            let w = mix(16., text_width(&self.g, &self.label_text, 13.5, 600, 100).min(280.) + 28., l);
-            let h = 31. * l;
-            let x = self.label_x.p.clamp(w / 2. + 12., self.g.screen.0 - w / 2. - 12.);
-            s.add(r(x - w / 2., mix(y + 12., y - 49., l) - h / 2., w, h), 16., 17., 0.);
+            let b = self.bubble_now(l);
+            s.add(b, (b.h / 2.).min(24.), 17., 0.);
         }
         let t = self.open.p;
         if t > 0.01 {
@@ -388,15 +500,50 @@ impl App {
         }
         let l = ((self.label.p - 0.55) / 0.45).clamp(0., 1.);
         if l > 0.01 {
-            let w = text_width(&self.g, &self.label_text, 13.5, 600, 100).min(280.);
-            let x = self.label_x.p.clamp(w / 2. + 26., self.g.screen.0 - w / 2. - 26.);
-            p.text(&self.label_text, r(x - w / 2. - 2., mix(self.bar_y() + 12., self.bar_y() - 49., self.label.p) - 15., w + 4., 30.), 13.5, 600, 100, 1, a(WHITE, l));
+            let b = self.bubble_now(self.label.p.clamp(0., 1.1));
+            if self.bubble == Bubble::Label { p.text(&self.label_text, r(b.x + 12., b.y, b.w - 24., b.h), 13.5, 600, 100, 1, a(WHITE, l)); }
+            else { p.clip(b, || p.fade(l * ease(self.bub_in), (1. - ease(self.bub_in)) * 8., || self.bubble_paint(p))); }
         }
         let c = ease((self.open.p - 0.62) / 0.38);
         if c > 0.01 {
             // Only as much as the rising liquid already covers.
             let (b, up) = (self.panel(), self.open.p.min(1.));
             p.clip(r(b.x, b.y + b.h * (1. - up) + 6. * (1. - up), b.w, b.h), || p.fade(c, (1. - c) * 26., || self.drawer_paint(p)));
+        }
+    }
+    /// The bubble as it is right now, on its way out of the bar.
+    fn bubble_now(&self, l: f32) -> R {
+        let (w, h, y) = (mix(16., self.bub.0.p, l), self.bub.1.p * l, self.bar_y());
+        let x = self.label_x.p.clamp(w / 2. + 12., self.g.screen.0 - w / 2. - 12.);
+        r(x - w / 2., mix(y + 27., y - 33.5, l) - h, w, h)
+    }
+    fn bubble_paint(&self, p: &Painter) {
+        let hot = self.hit(self.mouse.0, self.mouse.1);
+        if self.bubble == Bubble::Menu {
+            for (i, (act, text)) in self.menu().iter().enumerate() {
+                let b = self.row(i);
+                if hot == Hit::Menu(i) { p.fill(b, 14., [1., 1., 1., 0.12]); }
+                let pinned = self.owner().is_some_and(|i| self.apps[i].pinned);
+                let icon = match act {
+                    Act::Open => "<path d='M12 5.5V18.5 M5.5 12H18.5'/>",
+                    Act::Close => "<path d='M7 7L17 17 M17 7L7 17'/>",
+                    Act::Pin if pinned => "<path d='M9 4H15L14.4 10L17.5 13.5H6.5L9.6 10Z M12 13.5V20 M4.5 4.5L19.5 19.5'/>",
+                    Act::Pin => "<path d='M9 4H15L14.4 10L17.5 13.5H6.5L9.6 10Z M12 13.5V20'/>",
+                };
+                p.icon(icon, r(b.x + 12., b.cy() - 8.5, 17., 17.), if hot == Hit::Menu(i) { p.accent() } else { DIM });
+                p.text(text, r(b.x + 40., b.y, b.w - 44., b.h), 14., 600, 100, 0, WHITE);
+            }
+            return;
+        }
+        let Some(app) = self.owner().map(|i| &self.apps[i]) else { return };
+        for (i, (h, t)) in self.thumb_boxes().into_iter().enumerate() {
+            let on = hot == Hit::Peek(i) || hot == Hit::PeekClose(i);
+            if on { p.fill(r(t.x - 6., t.y - 27., t.w + 12., t.h + 34.), 15., [1., 1., 1., 0.12]); }
+            let name = title(h);
+            p.text(if name.is_empty() { &app.name } else { &name }, r(t.x + 3., t.y - 25., t.w - 28., 22.), 12.5, 600, 100, 0, if on || h == self.front { WHITE } else { DIM });
+            if on { p.icon("<path d='M7 7L17 17 M17 7L7 17'/>", r(t.x + t.w - 18., t.y - 21., 15., 15.), if hot == Hit::PeekClose(i) { p.accent() } else { DIM }); }
+            p.fill(t, 6., [1., 1., 1., 0.05]);
+            p.img(&app.id, r(t.cx() - 20., t.cy() - 20., 40., 40.), 0.9); // stays visible for a minimised window, which has no picture
         }
     }
     fn drawer_paint(&self, p: &Painter) {
@@ -424,11 +571,12 @@ impl App {
             }
         });
         if self.found.is_empty() && !blank { p.text("No app with that name", r(g.x, g.y + 20., g.w, 40.), 16., 600, 100, 1, DIM); }
-        let (rep, quit) = self.footer();
-        let on = self.cfg.replace;
-        p.fill(r(rep.x + 8., rep.y + 7., 36., 20.), 10., if on { p.accent() } else { [1., 1., 1., 0.16] });
-        p.fill(r(rep.x + if on { 27. } else { 11. }, rep.y + 10., 14., 14.), 7., if on { INK } else { WHITE });
-        p.text("Hide the Windows taskbar", r(rep.x + 54., rep.y, rep.w - 54., rep.h), 13., 560, 100, 0, WHITE);
+        let (rep, start, quit) = self.footer();
+        for (b, on, text) in [(rep, self.cfg.replace, "Hide the Windows taskbar"), (start, self.startup, "Start with Windows")] {
+            p.fill(r(b.x + 8., b.y + 7., 36., 20.), 10., if on { p.accent() } else { [1., 1., 1., 0.16] });
+            p.fill(r(b.x + if on { 27. } else { 11. }, b.y + 10., 14., 14.), 7., if on { INK } else { WHITE });
+            p.text(text, r(b.x + 54., b.y, b.w - 54., b.h), 13., 560, 100, 0, WHITE);
+        }
         p.text("Quit", quit, 13., 560, 100, 1, DIM);
     }
 
@@ -461,7 +609,9 @@ impl App {
     fn render(&mut self) {
         if self.dirty && let Some(mut s) = self.surf.take() {
             let tall = self.open.p > 0.004 || self.open.to > 0.5;
-            let view = if tall { r(0., 0., self.g.screen.0, self.win_h) } else { r(0., self.win_h - STRIP, self.g.screen.0, STRIP) };
+            // Three heights: the bar, the bar with a grown bubble, and everything.
+            let strip = if self.label.p > 0.01 && self.bub.1.p.max(self.bub.1.to) > 40. { BAR_H + GAP + THUMB + 130. } else { STRIP };
+            let view = if tall { r(0., 0., self.g.screen.0, self.win_h) } else { r(0., self.win_h - strip, self.g.screen.0, strip) };
             let _ = s.resize(&self.g, view);
             let mut sc = self.bar_scene();
             for q in &mut sc.shapes { q.0[1] -= view.y; }
@@ -471,6 +621,7 @@ impl App {
             self.surf = Some(s);
             self.dirty = false;
             self.shape_region();
+            self.update_peeks();
         }
         for i in 0..self.cards.len() {
             if !self.cards[i].dirty { continue; }
@@ -491,13 +642,17 @@ impl App {
     fn shape_region(&mut self) {
         let s = self.g.scale;
         let (l, rr) = self.edges.iter().filter(|e| e.1.to - e.0.to > 2.).fold((1e6f32, 0f32), |m, e| (m.0.min(e.0.to), m.1.max(e.1.to)));
-        let key = (l as i32 - 24, rr as i32 + 24, self.label.p > 0.01 || self.hover.is_some(), self.open.p > 0.004 || self.open.to > 0.5);
+        let shown = self.label.p > 0.01 || self.hover.is_some();
+        let b = self.bubble_box();
+        // While something shows above the bar: its height, and wide enough for its label to slide along.
+        let top = if shown { (b.h + 53.).max(84.) as i32 } else { 12 };
+        let side = if shown { 120 } else { 0 };
+        let key = ((l as i32 - 24 - side).min(if shown { b.x as i32 - 20 } else { i32::MAX }), (rr as i32 + 24 + side).max(if shown { (b.x + b.w) as i32 + 20 } else { 0 }), top, self.open.p > 0.004 || self.open.to > 0.5);
         if key == self.region || self.hwnd.is_invalid() { return; }
         self.region = key;
         let px = |v: f32| (v * s) as i32;
-        let (top, extra) = if key.2 { (84., 120) } else { (12., 0) };
         unsafe {
-            let rgn = CreateRectRgn(px((key.0 - extra) as f32), px(self.bar_y() - top), px((key.1 + extra) as f32), px(self.win_h));
+            let rgn = CreateRectRgn(px(key.0 as f32), px(self.bar_y() - key.2 as f32), px(key.1 as f32), px(self.win_h));
             if key.3 {
                 let p = self.panel().grow(40.);
                 let more = CreateRectRgn(px(p.x), px(p.y), px(p.x + p.w), px(self.win_h));
@@ -534,10 +689,11 @@ impl App {
     fn set_open(&mut self, on: bool) {
         if on == (self.open.to > 0.5) { return; }
         self.open.to = on as u8 as f32;
-        self.hover = None;
+        self.hide_bubble();
         self.dirty = true;
         if on {
             self.query.clear();
+            self.startup = autostart();
             self.search();
             let x = self.anims.get("start").map_or(0., |a| a.x.p);
             self.ripples.push([x, self.bar_y() + 28., 0., 0.9]);
@@ -620,12 +776,18 @@ impl App {
         let s = self.g.scale;
         RECT { left: 0, top: 0, right: (self.g.screen.0 * s).round() as i32, bottom: (self.g.screen.1 * s).round() as i32 - strip(s) }
     }
+    fn trace_places(&self) { if std::env::var_os("PUDDLE_TRACE").is_some() { for i in self.layout().0 { trace(&format!("at {:.0} {}", i.b.cx(), i.key)); } } }
     fn refresh_apps(&mut self) {
         let t = Instant::now();
         let front = unsafe { GetForegroundWindow() }.0 as isize;
         let now = apps(&self.apps, &self.pins);
         if now != self.apps || front != self.front {
+            let mine = |s: &Self, l: &[AppSlot]| s.owner().and_then(|i| s.apps.get(i)).and_then(|o| l.iter().find(|a| a.id == o.id)).map(|a| a.wins.len());
+            let (had, has) = (mine(self, &self.apps), mine(self, &now));
             (self.apps, self.front, self.dirty) = (now, front, true);
+            self.trace_places();
+            // A window opened or closed while its previews are up.
+            if self.bubble != Bubble::Label && had != has { if has.unwrap_or(0) > 0 { self.show_bubble(self.bubble) } else { self.hide_bubble() } }
             self.want_icons();
         }
         self.settle_cards();
@@ -633,6 +795,7 @@ impl App {
         self.scans.1 += t.elapsed().as_secs_f32();
     }
     fn click_slot(&mut self, s: Slot) {
+        if self.bubble != Bubble::Label { self.show_bubble(Bubble::Label); }
         let key = self.layout().0.into_iter().find(|i| i.slot == s).map(|i| i.key).unwrap_or_default();
         if let Some(a) = self.anims.get_mut(&key) {
             a.hop.v = 150.;
@@ -760,9 +923,9 @@ impl App {
 }
 
 /// Pinned and running apps, read on a thread of its own at startup.
-fn list_apps() -> (Vec<AppSlot>, Vec<AppSlot>) {
+fn list_apps(own: Option<Vec<AppSlot>>) -> (Vec<AppSlot>, Vec<AppSlot>) {
     unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
-    let p = pins();
+    let p = own.unwrap_or_else(pins);
     let a = apps(&[], &p);
     (p, a)
 }
@@ -811,7 +974,8 @@ fn on_bar(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     match msg {
         WM_MOUSEMOVE => {
             a.mouse = xy(lp, a.g.scale);
-            if !a.tracking {
+            // With PUDDLE_TEST set there may be no real pointer here, and asking about it would end the hover at once.
+            if !a.tracking && std::env::var_os("PUDDLE_TEST").is_none() {
                 a.tracking = true;
                 unsafe { let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: a.hwnd, dwHoverTime: 0 }); }
             }
@@ -822,9 +986,16 @@ fn on_bar(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     _ => {}
                 }
             }
-            let item = match a.hit(a.mouse.0, a.mouse.1) { Hit::Slot(s) => a.layout().0.into_iter().find(|i| i.slot == s), _ => None };
+            let hit = a.hit(a.mouse.0, a.mouse.1);
+            if a.bubble != Bubble::Label { a.dirty = true; }
+            if matches!(hit, Hit::Bubble | Hit::Peek(_) | Hit::PeekClose(_) | Hit::Menu(_)) { return ok; }
+            let item = match hit { Hit::Slot(s) => a.layout().0.into_iter().find(|i| i.slot == s), _ => None };
             let key = item.as_ref().map(|i| i.key.clone());
             if key != a.hover {
+                let peeking = a.hover.is_some() && a.bubble == Bubble::Peek;
+                a.hover = key;
+                a.dirty = true;
+                unsafe { let _ = KillTimer(Some(a.hwnd), 3); }
                 if let Some(i) = &item {
                     a.label_text = match i.slot {
                         Slot::Start => "Everything".into(),
@@ -838,26 +1009,33 @@ fn on_bar(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     };
                     a.label_x.to = i.b.cx();
                     if a.label.p < 0.05 { a.label_x = Spring::at(i.b.cx()); }
+                    let running = matches!(i.slot, Slot::App(n) if !a.apps[n].wins.is_empty());
+                    a.show_bubble(if peeking && running { Bubble::Peek } else { Bubble::Label });
+                    if running && !peeking { unsafe { SetTimer(Some(a.hwnd), 3, 420, None); } } // rest on an app and its label grows into previews
                 }
-                a.hover = key;
-                a.dirty = true;
             }
             if a.open.to > 0.5 { a.dirty = true; }
             ok
         }
-        WM_MOUSELEAVE => { (a.tracking, a.hover, a.mouse, a.dirty) = (false, None, (-1., -1.), true); ok }
+        WM_MOUSELEAVE => { (a.tracking, a.mouse) = (false, (-1., -1.)); a.hide_bubble(); ok }
         WM_LBUTTONDOWN => { let (x, y) = xy(lp, a.g.scale); a.press = Some((a.hit(x, y), x, y)); unsafe { SetCapture(a.hwnd); } ok }
         WM_LBUTTONUP => {
             unsafe { let _ = ReleaseCapture(); }
             let (x, y) = xy(lp, a.g.scale);
             let hit = a.hit(x, y);
             let Some((down, ..)) = a.press.take() else { return ok };
+            trace(&format!("click at {x:.0},{y:.0}: {down:?} then {hit:?}"));
             if down != hit { return ok; }
             match hit {
                 Hit::Slot(s) => a.click_slot(s),
                 Hit::Tile(t) => { a.ripples.push([x, y, 0., 0.5]); a.use_tool(t) }
                 Hit::Entry(n) => a.run_entry(n),
                 Hit::Replace => a.set_replace(!a.cfg.replace),
+                Hit::Startup => { set_autostart(!a.startup); a.startup = autostart(); a.dirty = true; }
+                Hit::Menu(i) => { let act = a.menu()[i].0; a.run_act(act) }
+                Hit::Peek(i) => { let h = a.thumbs[i].0; a.hide_bubble(); focus(h) }
+                Hit::PeekClose(i) => close(a.thumbs[i].0),
+                Hit::Bubble => {}
                 Hit::Quit => unsafe { PostQuitMessage(0) },
                 Hit::Body => a.ripples.push([x, y, 0., 0.5]),
                 Hit::None => {}
@@ -867,7 +1045,20 @@ fn on_bar(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_MBUTTONUP => { let (x, y) = xy(lp, a.g.scale); if let Hit::Slot(Slot::App(i)) = a.hit(x, y) { launch(&a.apps[i].open); } ok }
         WM_RBUTTONUP => {
             let (x, y) = xy(lp, a.g.scale);
-            if let Hit::Slot(Slot::Chip(i)) = a.hit(x, y) { a.cfg.chips.remove(i); a.cfg.save(); a.hover = None; a.dirty = true; }
+            match a.hit(x, y) {
+                Hit::Slot(Slot::Chip(i)) => { a.cfg.chips.remove(i); a.cfg.save(); a.hide_bubble(); }
+                Hit::Slot(s @ Slot::App(_)) => {
+                    unsafe { let _ = KillTimer(Some(a.hwnd), 3); }
+                    if let Some(i) = a.layout().0.into_iter().find(|i| i.slot == s) {
+                        a.label_x.to = i.b.cx();
+                        if a.label.p < 0.05 { a.label_x = Spring::at(i.b.cx()); }
+                        trace(&format!("menu for {}", i.key));
+                        a.hover = Some(i.key);
+                        a.show_bubble(Bubble::Menu);
+                    }
+                }
+                _ => {}
+            }
             ok
         }
         WM_MOUSEWHEEL => {
@@ -916,7 +1107,15 @@ fn on_bar(a: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
         WM_HOTKEY => { a.set_open(a.open.to < 0.5); ok }
         WM_TIMER => {
-            if wp.0 == 1 { a.tick(); } else { unsafe { let _ = KillTimer(Some(a.hwnd), 2); } a.refresh_apps(); }
+            if wp.0 != 1 { unsafe { let _ = KillTimer(Some(a.hwnd), wp.0); } }
+            match wp.0 {
+                1 => a.tick(),
+                2 => a.refresh_apps(),
+                _ => if a.bubble == Bubble::Label && a.press.is_none() && a.open.to < 0.5 && a.owner().is_some_and(|i| !a.apps[i].wins.is_empty()) {
+                    trace(&format!("peek for {}", a.hover.as_deref().unwrap_or_default()));
+                    a.show_bubble(Bubble::Peek);
+                },
+            }
             ok
         }
         WM_WINDOWS => { unsafe { SetTimer(Some(a.hwnd), 2, 60, None); } ok }
@@ -1000,16 +1199,18 @@ fn run(args: &[String]) -> Result<()> {
             }
             WaitForSingleObject(only, 5000);
         }
-        let listed = std::thread::spawn(list_apps);
+        let screen = (px.0 as f32 / scale, px.1 as f32 / scale);
+        let mut cfg = std::fs::read_to_string(home().join("puddle.txt")).map(|s| Config::parse(&s)).unwrap_or_else(|_| Config::first_run(screen));
+        let own = cfg.pins.clone();
+        let listed = std::thread::spawn(move || list_apps(own));
         let g = Gfx::new((px.0 as u32, px.1 as u32), scale)?;
         trace("graphics ready");
-        let mut cfg = std::fs::read_to_string(home().join("puddle.txt")).map(|s| Config::parse(&s)).unwrap_or_else(|_| Config::first_run(g.screen));
         let (replace, cards) = (std::mem::take(&mut cfg.replace), cfg.cards.clone());
         let mut a = App::new(g, cfg, listed.join().unwrap_or_default());
         trace("apps and readings");
 
         let inst = GetModuleHandleW(None)?;
-        for class in [w!("PuddleBar"), w!("PuddleCard")] {
+        for class in [w!("PuddleBar"), w!("PuddleCard"), w!("PuddlePeek")] {
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst.into(), lpszClassName: class, hCursor: LoadCursorW(None, IDC_ARROW)?, ..Default::default() });
         }
         let top = px.1 - (a.win_h * scale).round() as i32;
@@ -1042,6 +1243,7 @@ fn run(args: &[String]) -> Result<()> {
         trace("strip, hotkey and hooks");
         if replace { app(&mut |a| a.set_replace(true)); }
 
+        app(&mut |a| a.trace_places());
         trace("running");
         let mut msg = MSG::default();
         'run: loop {
@@ -1084,6 +1286,17 @@ fn run(args: &[String]) -> Result<()> {
 const DEMO: &str = "|Calculator|Calendar|Camera|Character Map|Clock|Command Prompt|Control Panel|Disk Cleanup|Event Viewer|File Explorer|Firefox|Google Chrome|Magnifier|Media Player|Microsoft Edge|Microsoft Store|Narrator|Notepad|On-Screen Keyboard|Outlook|Paint|Phone Link|Photos|Quick Assist|Registry Editor|Settings|Snipping Tool|Sound Recorder|Spotify|Sticky Notes|Task Manager|Terminal|Visual Studio Code|Weather|Windows Security|Xbox|";
 const DEMO_BAR: [&str; 7] = ["File Explorer", "Microsoft Edge", "Visual Studio Code", "Terminal", "Spotify", "Photos", "Paint"];
 
+fn sample_window(p: &Painter, t: R, kind: usize) {
+    let (bg, bar) = if kind == 0 { ([0.10, 0.11, 0.16, 1.], [0.15, 0.16, 0.22, 1.]) } else { ([0.96, 0.95, 0.93, 1.], [0.88, 0.87, 0.85, 1.]) };
+    p.fill(t, 6., bg);
+    p.fill(r(t.x, t.y, t.w, 13.), 6., bar);
+    let inks: [Col; 4] = [[0.55, 0.70, 1., 0.9], [0.95, 0.62, 0.75, 0.9], [0.60, 0.88, 0.72, 0.9], [0.70, 0.72, 0.82, 0.55]];
+    for i in 0..8 {
+        let (inset, w) = ([0., 10., 20., 20., 10., 0., 10., 20.][i], [0.52, 0.38, 0.60, 0.30, 0.45, 0.22, 0.56, 0.34][i] * t.w);
+        p.fill(r(t.x + 14. + if kind == 0 { inset } else { 0. }, t.y + 22. + i as f32 * 12., w, 4.5), 2.2, if kind == 0 { inks[i % 4] } else { [0.25, 0.25, 0.30, if i == 0 { 0.85 } else { 0.35 }] });
+    }
+}
+
 struct Studio { a: App, t: Target, dir: String, n: u32 }
 impl Studio {
     fn new(g: Gfx, dir: &str, px: (i32, i32)) -> Result<Studio> {
@@ -1110,6 +1323,8 @@ impl Studio {
         let top = a.g.screen.1 - a.win_h;
         a.g.draw(&self.t, false, r(0., top, a.g.screen.0, a.win_h), (0., top), &a.bar_scene(), |p| {
             a.bar_paint(p);
+            // Live previews only exist on a real desktop, so the pictures get two drawn sample windows.
+            if a.bubble == Bubble::Peek { for (i, (_, t)) in a.thumb_boxes().into_iter().enumerate() { sample_window(p, t, i); } }
             if let Some((x, y)) = pointer { p.icon("<path fill='#ffffff' stroke='#10121c' stroke-opacity='1' stroke-width='1.4' d='M4 2.5L4 19L8.4 15.2L11.3 21.6L14.2 20.3L11.4 14.1L17 13.6Z'/>", r(x - 5., y - top - 3., 27., 27.), WHITE); }
         })?;
         a.g.save(&self.t, &format!("{}/{name}.png", self.dir))
@@ -1122,6 +1337,7 @@ impl Studio {
         self.a.label_x.to = i.b.cx();
         if self.a.label.p < 0.05 { self.a.label_x = Spring::at(i.b.cx()); }
         self.a.hover = Some(i.key);
+        self.a.show_bubble(Bubble::Label);
     }
 }
 
@@ -1135,7 +1351,16 @@ fn shots(g: Gfx, dir: &str, px: (i32, i32)) -> Result<()> {
     s.save("hover-start", None)?;
     s.run(2.);
     s.save("hover", None)?;
-    s.hover(None);
+    s.a.show_bubble(Bubble::Peek);
+    s.run(2.);
+    s.save("peek", None)?;
+    s.a.show_bubble(Bubble::Menu);
+    let b = s.a.row(1);
+    s.a.mouse = (b.cx(), b.cy());
+    s.run(2.);
+    s.save("menu", None)?;
+    s.a.mouse = (-1., -1.);
+    s.a.hide_bubble();
     s.run(1.);
     s.a.open.to = 1.;
     s.run(0.09);
@@ -1215,16 +1440,21 @@ mod tests {
         let rest = |a: &mut App| (0..1440).take_while(|_| a.step(1. / 144.) != Pace::Still).count() as f32 / 144.;
         assert!(rest(&mut a) < 5., "never settles after starting");
         (a.hover, a.label_text) = (Some("chip:Volume".into()), "Volume".into());
+        a.show_bubble(Bubble::Label);
         assert!(rest(&mut a) < 1.5, "keeps moving under a resting mouse");
-        a.hover = None;
+        for b in [Bubble::Peek, Bubble::Menu] { a.show_bubble(b); assert!(rest(&mut a) < 1.5, "keeps moving under a {b:?}"); }
+        a.hide_bubble();
         assert!(rest(&mut a) < 1.5, "keeps moving after the mouse leaves");
         a.set_open(true);
         assert!(rest(&mut a) < 3., "keeps moving with the drawer open");
     }
     #[test]
     fn settings_survive_a_round_trip() {
-        let c = Config { chips: vec![Tool::Timer, Tool::Load], cards: vec![(Tool::Clock, 12., 340., true)], replace: true, used: [("a,b=c".to_string(), 3)].into(), minutes: 40 };
+        let c = Config { chips: vec![Tool::Timer, Tool::Load], cards: vec![(Tool::Clock, 12., 340., true)], replace: true, used: [("a,b=c".to_string(), 3)].into(), minutes: 40,
+            pins: Some(vec![AppSlot { id: r"c:\x\y.exe".into(), name: "Y".into(), open: r"C:\x\Y.lnk".into(), pinned: true, wins: vec![] }]) };
         assert_eq!(Config::parse(&c.text()), c);
+        let none = Config { pins: Some(vec![]), minutes: 25, ..Default::default() };
+        assert_eq!(Config::parse(&none.text()), none, "unpinning everything must not bring the Windows pins back");
         assert_eq!(Config::parse("rubbish\ncard=Clock,x,1,0\nminutes=9999").minutes, 180);
     }
 }
